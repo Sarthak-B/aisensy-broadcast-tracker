@@ -989,7 +989,7 @@ jobs:
                       else:
                           isolated = detail_page.context.new_page()
                           try:
-                              rec = fetch_campaign(isolated, cand['name'], campaign_id=cid)
+                              rec = fetch_campaign(isolated, cand['name'], campaign_id=cid, listed_as_sent=True)
                               rec['Date'] = cand['timestamp']
                               rec['Displayed Campaign Time (IST)'] = cand['timestamp']
                               fetched.append(rec)
@@ -997,17 +997,20 @@ jobs:
                               print(f"BACKFILL captured: {cand['name']} | {cand['timestamp']} | ID: {cid}", flush=True)
                           finally:
                               isolated.close()
+                  except Exception as exc:
+                      failed.append(cand)
+                      print(f"WARNING: backfill could not capture {cand['name']} ({cand['created']}): {exc}", flush=True)
+                  finally:
+                      # Return to the same list page instead of reloading and paging from page 1.
+                      current = None
                       try:
-                          list_page.go_back(wait_until='domcontentloaded', timeout=20000)
+                          if '/view/' in list_page.url:
+                              list_page.go_back(wait_until='domcontentloaded', timeout=20000)
                           _, back_rows = bf_settle(list_page, timeout=15)
                           if any(r['name'] == cand['name'] and r['created'] == cand['created'] for r in back_rows):
                               current = cand['page_no']
                       except Exception:
                           current = None
-                  except Exception as exc:
-                      failed.append(cand)
-                      current = None
-                      print(f"WARNING: backfill could not capture {cand['name']} ({cand['created']}): {exc}", flush=True)
               summary = {'from': raw_from, 'to': raw_to, 'in_window': in_window_total, 'missing': len(unique),
                          'captured': len(fetched), 'failed': [c['name'] for c in failed], 'deferred': deferred}
               print(f"BACKFILL done: {summary['captured']} captured, {len(failed)} failed, {deferred} deferred.", flush=True)
@@ -1249,7 +1252,7 @@ jobs:
                   print(f'Optional content extraction failed for {campaign_id}: {type(exc).__name__}', flush=True)
                   return '', 'Content lookup failed; previous value retained', ''
 
-          def fetch_campaign(page, name, campaign_id=None, metrics_only=False):
+          def fetch_campaign(page, name, campaign_id=None, metrics_only=False, listed_as_sent=False):
               expected_id = campaign_id
               page.goto('about:blank')
               with campaign_responses(page) as payloads, content_responses(page) as content_payloads:
@@ -1269,8 +1272,9 @@ jobs:
                       raise RuntimeError('Opened campaign ID does not match requested broadcast')
                   body = page.locator('body').inner_text()
                   status_match = re.search(r'(?im)^\s*Status\s*\n\s*([A-Z_]+)', body)
-                  if not status_match or status_match.group(1).upper() != 'SENT':
-                      raise RuntimeError('Campaign is not confirmed SENT; skipped')
+                  detail_status = status_match.group(1).upper() if status_match else 'not shown'
+                  if detail_status != 'SENT' and not listed_as_sent:
+                      raise RuntimeError(f'Campaign is not confirmed SENT (detail status: {detail_status}); skipped')
                   type_match = re.search(r'(?im)^\s*Campaign Type\s*\n\s*([A-Z_]+)', body)
                   if not type_match or type_match.group(1).upper() != 'BROADCAST':
                       raise RuntimeError('Campaign is not confirmed BROADCAST; skipped')
@@ -1289,6 +1293,11 @@ jobs:
                   missing = [key for key, value in values.items() if value is None]
                   if missing:
                       raise RuntimeError(f'Missing metrics for {name}: {missing}')
+                  if detail_status != 'SENT':
+                      # Backfill only: the list row showed SENT; accept when messages actually went out.
+                      if not values['Sent']:
+                          raise RuntimeError(f'Detail status {detail_status} with 0 sent; skipped')
+                      print(f'Accepted {name}: list shows SENT, detail status {detail_status}, sent={values["Sent"]}.', flush=True)
                   if metrics_only or (contents_by_id.get(campaign_id, {}).get('Message Content') and contents_by_id[campaign_id].get('Content Source') == f'Campaign {campaign_id} | Preview v11'):
                       message_content, content_status, content_source = '', '', ''
                   else:
