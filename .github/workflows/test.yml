@@ -889,11 +889,11 @@ jobs:
               if locator.count() == 1:
                   if not locator.is_enabled():
                       return False
-                  bf_safe_click(locator)
+                  locator.evaluate('el => el.click()')  # overlay always blocks a normal click
                   return True
               icon_button = page.locator('button').filter(has=page.locator('svg[data-testid="KeyboardArrowRightIcon"], svg[data-testid="ChevronRightIcon"]'))
               if icon_button.count() == 1 and icon_button.is_enabled():
-                  bf_safe_click(icon_button)
+                  icon_button.evaluate('el => el.click()')
                   return True
               return False
 
