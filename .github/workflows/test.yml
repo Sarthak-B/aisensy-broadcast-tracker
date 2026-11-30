@@ -15,6 +15,10 @@ on:
         description: 'Max missing broadcasts to open in one backfill run (rerun to continue).'
         required: false
         default: '150'
+      backfill_minutes:
+        description: 'Minutes to spend opening missing broadcasts before saving to the sheet (rerun to continue).'
+        required: false
+        default: '15'
   schedule:
     - cron: '23 */2 * * *'  # Every 2 hours, offset from GitHub's busy minute 0
 
@@ -67,6 +71,7 @@ jobs:
           BACKFILL_FROM: ${{ inputs.backfill_from }}
           BACKFILL_TO: ${{ inputs.backfill_to }}
           BACKFILL_MAX: ${{ inputs.backfill_max }}
+          BACKFILL_MINUTES: ${{ inputs.backfill_minutes }}
         run: |
           python - <<'PY'
           import json
@@ -786,7 +791,11 @@ jobs:
               return start.timestamp(), end.timestamp(), raw_from, raw_to, limit
 
           BACKFILL_MAX_PAGES = 80
-          BACKFILL_TIME_BUDGET = 150 * 60  # stop opening campaigns in time to write the sheet
+          try:
+              # Stop opening campaigns after this long, save what was captured; rerun to continue.
+              BACKFILL_TIME_BUDGET = max(3, min(150, int(os.environ.get('BACKFILL_MINUTES', '').strip() or 15))) * 60
+          except ValueError:
+              BACKFILL_TIME_BUDGET = 15 * 60
 
           def bf_safe_click(locator, timeout=5000):
               try:
@@ -1665,6 +1674,10 @@ jobs:
               fetched += backfilled
               selected, next_metric_cursor = metric_batch(
                   [cid for cid in order if re.fullmatch(r'[A-Za-z0-9]+', cid)], metric_cursor, METRICS_BATCH_SIZE)
+              if backfill_summary:
+                  # Backfill rounds spend their time on missing broadcasts; the regular
+                  # rotating metrics refresh resumes on the next normal sync.
+                  selected, next_metric_cursor = [], metric_cursor
               print(f'Checking metrics only for {len(selected)} saved broadcast(s); saved content is not fetched.', flush=True)
               for cid in selected:
                   try:
