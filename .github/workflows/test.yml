@@ -2,6 +2,19 @@ name: Sync AiSensy Broadcasts to Google Sheets
 
 on:
   workflow_dispatch:
+    inputs:
+      backfill_from:
+        description: 'Optional backfill: first broadcast date to capture (YYYY-MM-DD, IST). Leave blank for a normal sync.'
+        required: false
+        default: ''
+      backfill_to:
+        description: 'Optional backfill: last broadcast date to capture (YYYY-MM-DD, IST). Blank = same as backfill_from.'
+        required: false
+        default: ''
+      backfill_max:
+        description: 'Max missing broadcasts to open in one backfill run (rerun to continue).'
+        required: false
+        default: '150'
   schedule:
     - cron: '23 */2 * * *'  # Every 2 hours, offset from GitHub's busy minute 0
 
@@ -15,16 +28,34 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # Normal syncs keep the 25-minute limit; a manual date-range backfill gets 3 hours.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.backfill_from != '' && 180 || 25 }}
     steps:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
+      # Reuse the ~150 MB Chromium download between runs. The key changes weekly so
+      # a newer Playwright release is picked up without manual cache busting.
+      - name: Compute weekly cache key
+        id: week
+        run: echo "key=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browser and pip downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/ms-playwright
+            ~/.cache/pip
+          key: aisensy-pw-${{ runner.os }}-${{ steps.week.outputs.key }}
+          restore-keys: |
+            aisensy-pw-${{ runner.os }}-
+
       - name: Install dependencies
         run: |
-          pip install playwright gspread google-auth
+          pip install --disable-pip-version-check playwright gspread google-auth
+          # Downloads Chromium only when the cached copy does not match this Playwright version.
           python -m playwright install --with-deps chromium
 
       - name: Check latest broadcasts and refresh a small metrics batch
@@ -33,6 +64,9 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
           GOOGLE_SHEET_ID: ${{ vars.GOOGLE_SHEET_ID }}
+          BACKFILL_FROM: ${{ inputs.backfill_from }}
+          BACKFILL_TO: ${{ inputs.backfill_to }}
+          BACKFILL_MAX: ${{ inputs.backfill_max }}
         run: |
           python - <<'PY'
           import json
@@ -79,7 +113,8 @@ jobs:
           LIST_URL = f'https://app.aisensy.com/projects/{PROJECT_ID}/campaigns/all'
           MAX_CAMPAIGNS = 10
           METRICS_BATCH_SIZE = 10
-          MAX_DISCOVERY_PAGES = 3
+          MAX_DISCOVERY_PAGES = 5      # catch-up depth when page 1 has no saved broadcast
+          MAX_CATCHUP_PER_RUN = 12     # extra unsaved broadcasts opened per run during catch-up
           SHEET_ID = os.environ.get('GOOGLE_SHEET_ID', '').strip() or '1jXnQPQngi-FbEBBHC0tvaOTXxmtE5_miv6Mq0rTbmLQ'
           IST = ZoneInfo('Asia/Kolkata')
 
@@ -176,18 +211,16 @@ jobs:
                   walk(payload)
               return next(iter(values)) if len(values) == 1 else None
 
-          def read_saved_metric(ws, header):
-              if ws is None:
-                  return {}
-              rows = ws.get_all_values(value_render_option='UNFORMATTED_VALUE')
+          def read_saved_metric(rows, header):
+              # rows: one cached UNFORMATTED read of Broadcast Analysis (or []).
               if not rows or header not in rows[0]:
                   return {}
               col = rows[0].index(header)
               return {str(row[0]).strip(): count(row[col]) for row in rows[1:]
                       if row and len(row) > col and row[col] != ''}
 
-          def read_saved_clicks(ws):
-              return read_saved_metric(ws, 'Clicked')
+          def read_saved_clicks(rows):
+              return read_saved_metric(rows, 'Clicked')
 
           def failed_count(body):
               direct = metric(body, 'Failed')
@@ -360,8 +393,7 @@ jobs:
                   return ''
               return actual_sent_value(value)
 
-          def read_analysis_times(ws):
-              rows = ws.get_all_values(value_render_option='UNFORMATTED_VALUE')
+          def read_analysis_times(rows):
               if not rows:
                   return {}
               header = [str(v).strip() for v in rows[0]]
@@ -616,32 +648,93 @@ jobs:
               }""")
 
           def discover_new_broadcasts(list_page, detail_page, saved):
+              # A visible row whose exact name AND displayed time already belong to a
+              # saved campaign is not new, so it needs no click, ID lookup or list reload.
+              # Same name on a different time (reused campaign names) is still opened.
+              saved_keys = set()
+              for rec in saved.values():
+                  for stamp in (rec.get('Displayed Campaign Time (IST)'), rec.get('Broadcast Sent At (IST)'), date_with_time(rec)):
+                      if stamp:
+                          saved_keys.add((rec.get('Campaign Name', ''), stamp))
+
+              def page_rows(first_page):
+                  rows = []
+                  for _ in range(20 if first_page else 10):
+                      rows = visible_sent_rows(list_page)
+                      if rows:
+                          break
+                      list_page.wait_for_timeout(500)
+                  for row in rows:
+                      row['timestamp'] = displayed_campaign_time('Created At\n' + row['created'])
+                      if not row['timestamp']:
+                          raise RuntimeError('Visible campaign date could not be parsed; refusing to guess latest campaigns.')
+                  return rows
+
+              def open_list_page(page_index):
+                  wait_for_list(list_page)
+                  for _ in range(page_index):
+                      if not next_campaign_page(list_page):
+                          raise RuntimeError(f'Could not return to campaign list page {page_index + 1}')
+
+              # Catch-up scan: page 1 always; older pages only while EVERY sent row on
+              # the current page is unsaved (e.g. after a session outage). The first
+              # page that contains a saved row marks where history already starts.
               wait_for_list(list_page)
-              rows = []
-              for _ in range(20):
-                  rows = visible_sent_rows(list_page)
-                  if rows:
-                      break
-                  list_page.wait_for_timeout(500)
+              rows = page_rows(True)
               if not rows:
                   save_list_diagnostics(list_page, [])
                   raise RuntimeError('No sent broadcast rows could be identified on the visible campaign list. See aisensy-debug; this is not a successful zero-new run.')
               for row in rows:
-                  row['timestamp'] = displayed_campaign_time('Created At\n' + row['created'])
-                  if not row['timestamp']:
-                      raise RuntimeError('Visible campaign date could not be parsed; refusing to guess latest campaigns.')
-              latest = sorted(rows, key=lambda row: chronological_time(row['timestamp']), reverse=True)[:MAX_CAMPAIGNS]
+                  row['page'] = 0
+              collected = list(rows)
+              page_index = 0
+              while (saved and page_index + 1 < MAX_DISCOVERY_PAGES
+                     and rows and all((r['name'], r['timestamp']) not in saved_keys for r in rows)):
+                  if not next_campaign_page(list_page):
+                      break
+                  page_index += 1
+                  rows = page_rows(False)
+                  for row in rows:
+                      row['page'] = page_index
+                  collected += rows
+                  print(f'Catch-up: page {page_index + 1} scanned ({len(rows)} sent rows) because the previous page had no saved broadcast.', flush=True)
+              if page_index + 1 >= MAX_DISCOVERY_PAGES and rows and saved and all((r['name'], r['timestamp']) not in saved_keys for r in rows):
+                  print(f'WARNING: {MAX_DISCOVERY_PAGES} list pages contained only unsaved broadcasts; older ones may still be missing. Raise MAX_DISCOVERY_PAGES or backfill.', flush=True)
+
+              unique = {}
+              for row in collected:
+                  unique.setdefault((row['name'], row['timestamp']), row)
+              ordered = sorted(unique.values(), key=lambda row: chronological_time(row['timestamp']), reverse=True)
+              pending = [row for row in ordered if (row['name'], row['timestamp']) not in saved_keys]
+              skipped = len(ordered) - len(pending)
+              # Open unsaved rows oldest first, so saved history always grows
+              # contiguously. If the per-run cap defers some, they are the NEWEST ones;
+              # page 1 then still has no saved row, so the next run scans deep again and
+              # resumes exactly where this one stopped (no holes in the history).
+              limit = MAX_CAMPAIGNS + MAX_CATCHUP_PER_RUN
+              targets = sorted(pending, key=lambda row: chronological_time(row['timestamp']))[:limit]
+              deferred = len(pending) - len(targets)
+              if deferred > 0:
+                  print(f'Catch-up: {deferred} newer unsaved broadcast(s) deferred to the next run.', flush=True)
+
               fetched = []
               failures = []
-              for row in latest:
+              current_page = page_index  # the list is currently showing this page
+              list_dirty = False
+              for row in targets:
                   name = row['name']
-                  print(f"Latest visible SENT broadcast: {name} | Created: {row['created']}", flush=True)
+                  print(f"Latest visible SENT broadcast: {name} | Created: {row['created']} | List page {row['page'] + 1}", flush=True)
                   try:
+                      if list_dirty or current_page != row['page']:
+                          open_list_page(row['page'])
+                          current_page = row['page']
+                          list_dirty = False
                       # Resolve identity by clicking this exact visible campaign, not a
                       # guessed endpoint or an unrelated background response object.
                       target = list_page.get_by_text(name, exact=True)
                       if target.count() != 1:
                           raise RuntimeError('Campaign name is ambiguous; cannot safely associate its ID')
+                      list_dirty = True
                       target.click(timeout=15000)
                       list_page.wait_for_url(re.compile(r'/campaigns/all/view/[A-Za-z0-9]+'), timeout=20000)
                       cid = re.search(r'/view/([A-Za-z0-9]+)', list_page.url).group(1)
@@ -660,13 +753,243 @@ jobs:
                           isolated.close()
                   except Exception as exc:
                       failures.append(name)
+                      list_dirty = True
                       print(f'WARNING: Latest broadcast not captured: {name}: {exc}', flush=True)
-                  finally:
-                      wait_for_list(list_page)
               if failures:
                   raise RuntimeError('Latest broadcast discovery incomplete for: ' + ', '.join(failures) + '. No sheet update performed; retry after resolving the warnings.')
-              print(f'Latest {len(latest)} visible sent broadcasts checked; {len(fetched)} new IDs captured.', flush=True)
+              print(f'{len(ordered)} visible sent broadcasts checked across {page_index + 1} list page(s); '
+                    f'{skipped} already saved, {len(fetched)} new IDs captured'
+                    + (f', {deferred} deferred' if deferred > 0 else '') + '.', flush=True)
               return fetched, True
+
+          # ---- Optional date-range backfill (manual runs only) ------------------
+          # Recovers broadcasts missed while syncs were failing (e.g. an expired
+          # AiSensy login). Pages through the campaign list newest -> oldest, keeps
+          # SENT broadcasts whose displayed time falls in the window, skips ones
+          # already saved, and opens each missing one by clicking its exact row.
+          def parse_backfill_window():
+              raw_from = os.environ.get('BACKFILL_FROM', '').strip()
+              raw_to = os.environ.get('BACKFILL_TO', '').strip() or raw_from
+              if not raw_from:
+                  return None
+              try:
+                  start = datetime.strptime(raw_from, '%Y-%m-%d').replace(tzinfo=IST)
+                  end = datetime.strptime(raw_to, '%Y-%m-%d').replace(tzinfo=IST) + timedelta(days=1)
+              except ValueError:
+                  raise RuntimeError('backfill_from / backfill_to must be YYYY-MM-DD; nothing was changed.') from None
+              if end <= start:
+                  raise RuntimeError('backfill_to is before backfill_from; nothing was changed.')
+              try:
+                  limit = max(1, int(os.environ.get('BACKFILL_MAX', '').strip() or 150))
+              except ValueError:
+                  limit = 150
+              return start.timestamp(), end.timestamp(), raw_from, raw_to, limit
+
+          BACKFILL_MAX_PAGES = 80
+          BACKFILL_TIME_BUDGET = 150 * 60  # stop opening campaigns in time to write the sheet
+
+          def bf_safe_click(locator, timeout=5000):
+              try:
+                  locator.click(timeout=timeout)
+                  return
+              except Exception as exc:
+                  print(f'Normal click blocked ({type(exc).__name__}); clicking the element directly.', flush=True)
+              try:
+                  locator.scroll_into_view_if_needed(timeout=3000)
+              except Exception:
+                  pass
+              locator.evaluate('el => el.click()')
+
+          def bf_maximise_rows_per_page(page):
+              try:
+                  label = page.get_by_text(re.compile(r'Rows per page', re.I)).first
+                  if label.count() == 0:
+                      return
+                  trigger = label.locator('xpath=following::*[@role="combobox" or @aria-haspopup="listbox"][1]')
+                  if trigger.count() == 0:
+                      return
+                  bf_safe_click(trigger.first)
+                  options = page.locator('[role="listbox"] [role="option"]')
+                  options.first.wait_for(timeout=5000)
+                  sizes = [(int(re.sub(r'\D', '', text) or 0), i) for i, text in enumerate(options.all_inner_texts())]
+                  best = max(sizes) if sizes else (0, 0)
+                  if best[0] > 0:
+                      bf_safe_click(options.nth(best[1]))
+                      page.wait_for_timeout(1500)
+                      print(f'Rows per page set to {best[0]}.', flush=True)
+                  else:
+                      page.keyboard.press('Escape')
+              except Exception as exc:
+                  print(f'Could not change rows per page ({type(exc).__name__}); using the default.', flush=True)
+                  try:
+                      page.keyboard.press('Escape')
+                  except Exception:
+                      pass
+
+          def bf_tag_rows(page):
+              return page.evaluate(r"""() => {
+                  document.querySelectorAll('[data-bf-row]').forEach(el => el.removeAttribute('data-bf-row'));
+                  const visible = el => !!(el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+                  const date = /[A-Za-z]{3}\s+\d{1,2},\s+\d{4},?\s+\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M/i;
+                  const out = [];
+                  const seen = new Set();
+                  for (const el of document.querySelectorAll('td,div,span,p')) {
+                      if (!visible(el) || el.textContent.trim() !== 'BROADCAST') continue;
+                      let row = el.parentElement;
+                      for (let depth = 0; row && depth < 8; depth++, row = row.parentElement) {
+                          const lines = (row.innerText || '').split('\n').map(x=>x.trim()).filter(Boolean);
+                          if (lines.filter(x=>x === 'BROADCAST').length > 1) break;
+                          const index = lines.indexOf('BROADCAST');
+                          const stamp = (row.innerText || '').match(date);
+                          if (index < 1 || !stamp || !lines.some(x=>/^sent$/i.test(x))) continue;
+                          const name = lines[index-1];
+                          if (/^(campaign|type|status|audience)$/i.test(name) || seen.has(row)) break;
+                          seen.add(row);
+                          row.setAttribute('data-bf-row', String(out.length));
+                          out.push({idx: out.length, name, created: stamp[0]});
+                          break;
+                      }
+                  }
+                  return out;
+              }""")
+
+          def bf_signature(rows):
+              return tuple((r['name'], r['created']) for r in rows)
+
+          def bf_state(page):
+              pager = page.evaluate(r"""() => ((document.body?.innerText||'').match(/\d+\s*[-–]\s*\d+\s+of\s+[\d,]+/i)||[''])[0]""")
+              return pager, bf_tag_rows(page)
+
+          def bf_settle(page, prev=None, timeout=25):
+              deadline = time.monotonic() + timeout
+              last = None
+              while time.monotonic() < deadline:
+                  pager, rows = bf_state(page)
+                  state = (pager, bf_signature(rows))
+                  if (prev is None or state != prev) and (rows or pager):
+                      if state == last:
+                          return pager, rows
+                      last = state
+                  page.wait_for_timeout(600)
+              raise RuntimeError('Campaign list did not settle on a new page.')
+
+          def bf_advance(page, pager, rows):
+              if not next_campaign_page(page):
+                  return None
+              return bf_settle(page, prev=(pager, bf_signature(rows)))
+
+          def bf_goto_page(page, page_no):
+              wait_for_list(page)
+              bf_maximise_rows_per_page(page)
+              pager, rows = bf_settle(page)
+              for _ in range(page_no):
+                  result = bf_advance(page, pager, rows)
+                  if result is None:
+                      raise RuntimeError(f'Could not reach list page {page_no + 1}.')
+                  pager, rows = result
+              return rows
+
+          def backfill_broadcasts(list_page, detail_page, saved, already_fetched):
+              window = parse_backfill_window()
+              if not window:
+                  return [], None
+              start_ts, end_ts, raw_from, raw_to, limit = window
+              started = time.monotonic()
+              print(f'BACKFILL: looking for SENT broadcasts from {raw_from} to {raw_to} (IST).', flush=True)
+              saved_keys = set()
+              for rec in list(saved.values()) + list(already_fetched):
+                  for stamp in (rec.get('Displayed Campaign Time (IST)'), rec.get('Broadcast Sent At (IST)'), date_with_time(rec)):
+                      if stamp:
+                          saved_keys.add((rec.get('Campaign Name', ''), stamp))
+              known_ids = set(saved) | {rec['Campaign ID'] for rec in already_fetched}
+
+              # 1) Scan the list newest -> oldest until every row is older than the window.
+              wait_for_list(list_page)
+              bf_maximise_rows_per_page(list_page)
+              pager, rows = bf_settle(list_page)
+              candidates, in_window_total, page_no = [], 0, 0
+              while True:
+                  dated = []
+                  for r in rows:
+                      stamp = displayed_campaign_time('Created At\n' + r['created'])
+                      if not stamp:
+                          raise RuntimeError(f"Backfill could not parse list date {r['created']!r}; nothing was changed.")
+                      dated.append((r, stamp, chronological_time(stamp)))
+                  in_window = [(r, stamp) for r, stamp, ts in dated if start_ts <= ts < end_ts]
+                  in_window_total += len(in_window)
+                  for r, stamp in in_window:
+                      if (r['name'], stamp) not in saved_keys:
+                          candidates.append({'name': r['name'], 'created': r['created'], 'timestamp': stamp, 'page_no': page_no})
+                  print(f'BACKFILL list page {page_no + 1} ({pager or "no pager text"}): {len(rows)} sent rows, {len(in_window)} in window.', flush=True)
+                  if dated and all(ts < start_ts for _, _, ts in dated):
+                      print('BACKFILL: reached broadcasts older than the start date; list scan complete.', flush=True)
+                      break
+                  if page_no + 1 >= BACKFILL_MAX_PAGES:
+                      print(f'WARNING: backfill stopped at the {BACKFILL_MAX_PAGES}-page safety limit.', flush=True)
+                      break
+                  result = bf_advance(list_page, pager, rows)
+                  if result is None:
+                      print('BACKFILL: reached the last list page.', flush=True)
+                      break
+                  pager, rows = result
+                  page_no += 1
+
+              unique = {}
+              for cand in candidates:
+                  unique.setdefault((cand['name'], cand['timestamp']), cand)
+              pending = sorted(unique.values(), key=lambda c: chronological_time(c['timestamp']))
+              deferred = max(0, len(pending) - limit)
+              pending = pending[:limit]
+              print(f'BACKFILL: {in_window_total} broadcasts in window, {len(unique)} not yet in the sheet, opening {len(pending)}'
+                    + (f' ({deferred} left for a rerun)' if deferred else '') + '.', flush=True)
+
+              # 2) Open each missing row from its own list page; read the ID from the URL.
+              fetched, failed, current = [], [], None
+              for number_done, cand in enumerate(sorted(pending, key=lambda c: (c['page_no'], c['timestamp']))):
+                  if time.monotonic() - started > BACKFILL_TIME_BUDGET:
+                      deferred += len(pending) - number_done
+                      print(f'BACKFILL: time budget reached; {len(pending) - number_done} left for a rerun.', flush=True)
+                      break
+                  try:
+                      if current != cand['page_no']:
+                          bf_goto_page(list_page, cand['page_no'])
+                          current = cand['page_no']
+                      match = [r for r in bf_tag_rows(list_page) if r['name'] == cand['name'] and r['created'] == cand['created']]
+                      if len(match) != 1:
+                          raise RuntimeError('row not found uniquely on its list page')
+                      row = list_page.locator(f'[data-bf-row="{match[0]["idx"]}"]')
+                      current = None  # clicking leaves the list
+                      bf_safe_click(row.get_by_text(cand['name'], exact=True).first, timeout=15000)
+                      list_page.wait_for_url(re.compile(r'/campaigns/all/view/[A-Za-z0-9]+'), timeout=20000)
+                      cid = re.search(r'/view/([A-Za-z0-9]+)', list_page.url).group(1)
+                      if cid in known_ids:
+                          print(f"BACKFILL already saved: {cand['name']} | ID: {cid}", flush=True)
+                      else:
+                          isolated = detail_page.context.new_page()
+                          try:
+                              rec = fetch_campaign(isolated, cand['name'], campaign_id=cid)
+                              rec['Date'] = cand['timestamp']
+                              rec['Displayed Campaign Time (IST)'] = cand['timestamp']
+                              fetched.append(rec)
+                              known_ids.add(cid)
+                              print(f"BACKFILL captured: {cand['name']} | {cand['timestamp']} | ID: {cid}", flush=True)
+                          finally:
+                              isolated.close()
+                      try:
+                          list_page.go_back(wait_until='domcontentloaded', timeout=20000)
+                          _, back_rows = bf_settle(list_page, timeout=15)
+                          if any(r['name'] == cand['name'] and r['created'] == cand['created'] for r in back_rows):
+                              current = cand['page_no']
+                      except Exception:
+                          current = None
+                  except Exception as exc:
+                      failed.append(cand)
+                      current = None
+                      print(f"WARNING: backfill could not capture {cand['name']} ({cand['created']}): {exc}", flush=True)
+              summary = {'from': raw_from, 'to': raw_to, 'in_window': in_window_total, 'missing': len(unique),
+                         'captured': len(fetched), 'failed': [c['name'] for c in failed], 'deferred': deferred}
+              print(f"BACKFILL done: {summary['captured']} captured, {len(failed)} failed, {deferred} deferred.", flush=True)
+              return fetched, summary
 
           def content_from_campaign(body, payloads, campaign_id):
               candidates = []
@@ -1005,6 +1328,93 @@ jobs:
           def update_values(ws, range_name, rows):
               ws.update(range_name=range_name, values=rows, value_input_option='RAW')
 
+          # ---- Batched presentation writes -------------------------------------
+          # Each Worksheet.format()/freeze() used to be its own paced API write
+          # (~45 per run x 1.25 s). They are now queued and sent in one batchUpdate.
+          format_requests = []
+
+          def fmt(ws, a1, cell_format):
+              rows = [int(n) for n in re.findall(r'[A-Z]+(\d+)', a1)]
+              if len(rows) == 2 and rows[1] < rows[0]:
+                  return  # empty range such as C2:C1 when a table has no rows
+              grid = gspread.utils.a1_range_to_grid_range(a1, ws.id)
+              format_requests.append({'repeatCell': {
+                  'range': grid, 'cell': {'userEnteredFormat': cell_format},
+                  'fields': 'userEnteredFormat(' + ','.join(cell_format.keys()) + ')'}})
+
+          def freeze(ws, rows=1, cols=None):
+              props = {'sheetId': ws.id, 'gridProperties': {'frozenRowCount': rows}}
+              fields = 'gridProperties.frozenRowCount'
+              if cols is not None:
+                  props['gridProperties']['frozenColumnCount'] = cols
+                  fields += ',gridProperties.frozenColumnCount'
+              format_requests.append({'updateSheetProperties': {'properties': props, 'fields': fields}})
+
+          def flush_formats():
+              for start in range(0, len(format_requests), 200):
+                  spreadsheet.batch_update({'requests': format_requests[start:start+200]})
+              format_requests.clear()
+
+          HEADER_STYLE = {
+              'backgroundColor': {'red': 0.12, 'green': 0.3, 'blue': 0.27},
+              'textFormat': {'bold': True, 'foregroundColor': {'red': 1, 'green': 1, 'blue': 1}},
+              'verticalAlignment': 'MIDDLE', 'wrapStrategy': 'WRAP',
+          }
+
+          def rgb(r, g, b):
+              return {'red': r, 'green': g, 'blue': b}
+
+          def col_range(ws, start_col, end_col=None):
+              # Row 2 to the end of the sheet, so appended and moved rows stay covered.
+              start = gspread.utils.a1_to_rowcol(start_col + '1')[1] - 1
+              end = gspread.utils.a1_to_rowcol((end_col or start_col) + '1')[1]
+              return {'sheetId': ws.id, 'startRowIndex': 1, 'startColumnIndex': start, 'endColumnIndex': end}
+
+          def reset_conditional_formats(ws, rules):
+              # Row moves split earlier rules into dozens of fragments. Rebuild the
+              # rule set for a managed tab from scratch on every writing run.
+              existing = next((len(sheet.get('conditionalFormats', [])) for sheet in sync_metadata.get('sheets', [])
+                               if sheet.get('properties', {}).get('sheetId') == ws.id), 0)
+              for _ in range(existing):
+                  format_requests.append({'deleteConditionalFormatRule': {'sheetId': ws.id, 'index': 0}})
+              for index, rule in enumerate(rules):
+                  format_requests.append({'addConditionalFormatRule': {'rule': rule, 'index': index}})
+
+          def rate_gradient(ranges, low=0.0, mid=None, high=None):
+              # Red (weak) -> white -> green (strong), on fixed thresholds so colours
+              # mean the same thing every day instead of shifting with min/max.
+              return {'ranges': ranges, 'gradientRule': {
+                  'minpoint': {'colorStyle': {'rgbColor': rgb(0.96, 0.78, 0.76)}, 'type': 'NUMBER', 'value': str(low)},
+                  'midpoint': {'colorStyle': {'rgbColor': rgb(1, 1, 1)}, 'type': 'NUMBER', 'value': str(mid)},
+                  'maxpoint': {'colorStyle': {'rgbColor': rgb(0.72, 0.88, 0.76)}, 'type': 'NUMBER', 'value': str(high)},
+              }}
+
+          def text_rule(ranges, condition, values, background=None, color=None, bold=False):
+              style = {}
+              if background:
+                  style['backgroundColorStyle'] = {'rgbColor': background}
+              text = {'bold': bold} if bold else {}
+              if color:
+                  text['foregroundColorStyle'] = {'rgbColor': color}
+              if text:
+                  style['textFormat'] = text
+              return {'ranges': ranges, 'booleanRule': {
+                  'condition': ({'type': condition, 'values': [{'userEnteredValue': v} for v in values]}
+                                if values else {'type': condition}),
+                  'format': style}}
+
+          def style_table(ws, last_col, frozen_cols=None, widths=None):
+              fmt(ws, f'A1:{last_col}1', HEADER_STYLE)
+              freeze(ws, 1, frozen_cols)
+              format_requests.append({'updateDimensionProperties': {
+                  'range': {'sheetId': ws.id, 'dimension': 'ROWS', 'startIndex': 0, 'endIndex': 1},
+                  'properties': {'pixelSize': 42}, 'fields': 'pixelSize'}})
+              for col, px in (widths or {}).items():
+                  index = gspread.utils.a1_to_rowcol(col + '1')[1] - 1
+                  format_requests.append({'updateDimensionProperties': {
+                      'range': {'sheetId': ws.id, 'dimension': 'COLUMNS', 'startIndex': index, 'endIndex': index + 1},
+                      'properties': {'pixelSize': px}, 'fields': 'pixelSize'}})
+
           def same_cell(old, new):
               if str(old or '') == str(new if new is not None else ''):
                   return True
@@ -1107,6 +1517,29 @@ jobs:
                   ws.batch_update(updates[start:start+100], value_input_option='RAW')
               sort_campaign_rows(ws, positions, [str(row[0]).strip() for row in rows])
 
+          def backfill_lines():
+              info = globals().get('backfill_summary')
+              if not info:
+                  return []
+              lines = [f"- Backfill {info['from']} to {info['to']}: {info['in_window']} sent broadcasts in AiSensy, "
+                       f"{info['missing']} were missing, {info['captured']} captured"]
+              if info['failed']:
+                  lines.append('- Backfill failed (rerun to retry): ' + ', '.join(info['failed']))
+              if info['deferred']:
+                  lines.append(f"- Backfill deferred to a rerun: {info['deferred']}")
+              return lines
+
+          def write_run_summary(lines):
+              # Shown on the GitHub run page; contains counts and names only, never secrets.
+              path = os.environ.get('GITHUB_STEP_SUMMARY')
+              if not path:
+                  return
+              try:
+                  with open(path, 'a', encoding='utf-8') as handle:
+                      handle.write('\n'.join(['### AiSensy sync', ''] + lines) + '\n')
+              except OSError:
+                  pass
+
           session_json = os.environ.get('AISENSY_SESSION', '').strip()
           google_json = (os.environ.get('GOOGLE_SERVICE_ACCOUNT_JSON', '').strip()
                          or os.environ.get('GOOGLE_CREDENTIALS', '').strip())
@@ -1166,9 +1599,11 @@ jobs:
           next_metric_cursor = metric_cursor
 
           analysis_ws = sheets_by_title.get('Broadcast Analysis')
-          source_times = read_analysis_times(analysis_ws) if analysis_ws else {}
-          saved_clicks = read_saved_clicks(analysis_ws)
-          saved_replies = read_saved_metric(analysis_ws, 'Replied')
+          # One read serves sent times, clicks and replies (previously three full reads).
+          analysis_rows_cache = analysis_ws.get_all_values(value_render_option='UNFORMATTED_VALUE') if analysis_ws else []
+          source_times = read_analysis_times(analysis_rows_cache)
+          saved_clicks = read_saved_clicks(analysis_rows_cache)
+          saved_replies = read_saved_metric(analysis_rows_cache, 'Replied')
           contents_ws = sheets_by_title.get('Broadcast Contents')
           contents_by_id = {}
           if contents_ws:
@@ -1204,9 +1639,17 @@ jobs:
               context = browser.new_context(storage_state=session, timezone_id='Asia/Kolkata',
                                             user_agent=('Mozilla/5.0 (Broadcast Automation - DO NOT LOG OUT) AppleWebKit/537.36 (KHTML, like Gecko) '
                                                         f'Chrome/{browser.version} Safari/537.36 BroadcastAutomation/1.0'))
+              # Text, links and JSON are all the scraper reads. Skipping image, font and
+              # media downloads makes each page load lighter; <img src> / <video src>
+              # attributes stay in the DOM, so media URLs in message content still resolve.
+              context.route('**/*', lambda route: route.abort()
+                            if route.request.resource_type in ('image', 'media', 'font')
+                            else route.continue_())
               list_page = context.new_page()
               page = context.new_page()
               fetched, list_available = discover_new_broadcasts(list_page, page, existing_by_id)
+              backfilled, backfill_summary = backfill_broadcasts(list_page, page, existing_by_id, fetched)
+              fetched += backfilled
               selected, next_metric_cursor = metric_batch(
                   [cid for cid in order if re.fullmatch(r'[A-Za-z0-9]+', cid)], metric_cursor, METRICS_BATCH_SIZE)
               print(f'Checking metrics only for {len(selected)} saved broadcast(s); saved content is not fetched.', flush=True)
@@ -1278,6 +1721,7 @@ jobs:
           if not new_count and not updated_count and not order_changed:
               persist_metric_cursor(next_metric_cursor)
               print('Nothing was updated: 0 new added; 0 existing updated. Sheets left unchanged.', flush=True)
+              write_run_summary([f'- Run time: {sync_time}', '- 0 new, 0 updated; sheets left unchanged', f'- Saved metrics refreshed this run: {len(selected)}'] + backfill_lines())
               sys.exit(0)
           print(f'{new_count} new added; {updated_count} existing broadcast(s) updated.', flush=True)
           if updated_campaign_names:
@@ -1288,12 +1732,13 @@ jobs:
               raise RuntimeError('Source times include campaigns missing from Broadcast_Data; no cleanup was performed.')
           data_rows = [output_row(rec) for rec in records]
           upsert_table(data_ws, HEADERS, data_rows, 'O')
-          data_ws.format(f'C2:C{len(data_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
-          data_ws.format(f'O2:O{len(data_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
-          data_ws.format(f'E2:I{len(data_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
-          data_ws.format(f'J2:K{len(data_rows)+1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
-          data_ws.format(f'L2:L{len(data_rows)+1}', {'numberFormat': {'type': 'CURRENCY', 'pattern': '₹#,##0.000'}})
-          data_ws.format(f'N2:N{len(data_rows)+1}', {'numberFormat': {'type': 'CURRENCY', 'pattern': '₹#,##0.00'}})
+          fmt(data_ws, f'C2:C{len(data_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
+          fmt(data_ws, f'O2:O{len(data_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
+          fmt(data_ws, f'E2:I{len(data_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+          fmt(data_ws, f'J2:K{len(data_rows)+1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+          fmt(data_ws, f'L2:L{len(data_rows)+1}', {'numberFormat': {'type': 'CURRENCY', 'pattern': '₹#,##0.000'}})
+          fmt(data_ws, f'N2:N{len(data_rows)+1}', {'numberFormat': {'type': 'CURRENCY', 'pattern': '₹#,##0.00'}})
+          style_table(data_ws, 'O', frozen_cols=2, widths={'A': 200, 'B': 260, 'C': 190, 'O': 190})
 
           summary_header = [
               'Campaign ID', 'Campaign Name', 'Date', 'Audience', 'Sent', 'Delivered',
@@ -1312,10 +1757,11 @@ jobs:
                   cost / delivered if delivered else 0, rec['Last Updated'],
               ])
           upsert_table(summary_ws, summary_header, summary_rows, 'L')
-          summary_ws.format(f'C2:C{len(summary_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
-          summary_ws.format(f'L2:L{len(summary_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
-          summary_ws.format(f'D2:H{len(summary_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
-          summary_ws.format(f'I2:K{len(summary_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.000'}})
+          fmt(summary_ws, f'C2:C{len(summary_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
+          fmt(summary_ws, f'L2:L{len(summary_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
+          fmt(summary_ws, f'D2:H{len(summary_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+          fmt(summary_ws, f'I2:K{len(summary_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.000'}})
+          style_table(summary_ws, 'L', frozen_cols=2, widths={'A': 200, 'B': 260, 'C': 190, 'L': 190})
 
           total_sent = sum(count(rec['Sent']) for rec in records)
           total_delivered = sum(count(rec['Delivered']) for rec in records)
@@ -1352,15 +1798,22 @@ jobs:
           dashboard_ws.batch_clear([f'A1:O{max(previous_dashboard, len(dashboard))}'])
           dashboard[12][1] = ist_now()  # Actual dashboard write time in IST
           update_values(dashboard_ws, f'A1:I{len(dashboard)}', dashboard)
-          dashboard_ws.format('B13', {'numberFormat': {'type': 'TEXT'}})
-          dashboard_ws.format('B2:B7', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
-          dashboard_ws.format('B10:B11', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
-          dashboard_ws.format('B8:B9', {'numberFormat': {'type': 'CURRENCY', 'pattern': '₹#,##0.00'}})
+          fmt(dashboard_ws, 'B13', {'numberFormat': {'type': 'TEXT'}})
+          fmt(dashboard_ws, 'B2:B7', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+          fmt(dashboard_ws, 'B10:B11', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+          fmt(dashboard_ws, 'B8:B9', {'numberFormat': {'type': 'CURRENCY', 'pattern': '₹#,##0.00'}})
+          fmt(dashboard_ws, 'B12', {'numberFormat': {'type': 'CURRENCY', 'pattern': '₹#,##0.000'}})
+          fmt(dashboard_ws, 'A15', {'textFormat': {'bold': True, 'fontSize': 12}})
+          fmt(dashboard_ws, 'A16:I16', HEADER_STYLE)
+          reset_conditional_formats(dashboard_ws, [
+              rate_gradient([{'sheetId': dashboard_ws.id, 'startRowIndex': 16, 'startColumnIndex': 6, 'endColumnIndex': 7}], 0.7, 0.82, 0.92),
+              rate_gradient([{'sheetId': dashboard_ws.id, 'startRowIndex': 16, 'startColumnIndex': 7, 'endColumnIndex': 8}], 0.15, 0.35, 0.6),
+          ])
           if records:
-              dashboard_ws.format(f'B17:B{16+len(records)}', {'numberFormat': {'type': 'TEXT'}})
-              dashboard_ws.format(f'C17:F{16+len(records)}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
-              dashboard_ws.format(f'G17:H{16+len(records)}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
-              dashboard_ws.format(f'I17:I{16+len(records)}', {'numberFormat': {'type': 'CURRENCY', 'pattern': '₹#,##0.00'}})
+              fmt(dashboard_ws, f'B17:B{16+len(records)}', {'numberFormat': {'type': 'TEXT'}})
+              fmt(dashboard_ws, f'C17:F{16+len(records)}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+              fmt(dashboard_ws, f'G17:H{16+len(records)}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+              fmt(dashboard_ws, f'I17:I{16+len(records)}', {'numberFormat': {'type': 'CURRENCY', 'pattern': '₹#,##0.00'}})
 
           # Clear only the timestamp columns added by earlier replacements.
           # Do not delete columns, which could shift unrelated references.
@@ -1483,20 +1936,29 @@ jobs:
               analysis_ws.add_cols(len(analysis_headers) - analysis_ws.col_count)
           ensure_rows(analysis_ws, len(analysis_rows) + 1)
           upsert_table(analysis_ws, analysis_headers, analysis_rows, 'AC')
-          spreadsheet.batch_update({'requests': [{'setDataValidation': {'range': {'sheetId': analysis_ws.id}, 'rule': None}}]})
-          analysis_ws.freeze(rows=1)
-          analysis_ws.format(f'C2:G{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
-          analysis_ws.format(f'T2:U{len(analysis_rows)+1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+          format_requests.append({'setDataValidation': {'range': {'sheetId': analysis_ws.id}, 'rule': None}})
+          freeze(analysis_ws)
+          fmt(analysis_ws, f'C2:G{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+          fmt(analysis_ws, f'T2:U{len(analysis_rows)+1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
           for col in ('H', 'V'):
-              analysis_ws.format(f'{col}2:{col}{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
+              fmt(analysis_ws, f'{col}2:{col}{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
           for col in ('I', 'J', 'M', 'O'):
-              analysis_ws.format(f'{col}2:{col}{len(analysis_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
-          analysis_ws.format(f'Z2:Z{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
-          analysis_ws.format(f'AA2:AA{len(analysis_rows)+1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
-          analysis_ws.format(f'AB2:AB{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
-          analysis_ws.format(f'AC2:AC{len(analysis_rows)+1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
-          analysis_ws.format(f'L2:L{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '0'}})
-          analysis_ws.format(f'P2:P{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '0.00'}})
+              fmt(analysis_ws, f'{col}2:{col}{len(analysis_rows)+1}', {'numberFormat': {'type': 'TEXT'}})
+          fmt(analysis_ws, f'Z2:Z{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+          fmt(analysis_ws, f'AA2:AA{len(analysis_rows)+1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+          fmt(analysis_ws, f'AB2:AB{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+          fmt(analysis_ws, f'AC2:AC{len(analysis_rows)+1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+          fmt(analysis_ws, f'L2:L{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '0'}})
+          fmt(analysis_ws, f'P2:P{len(analysis_rows)+1}', {'numberFormat': {'type': 'NUMBER', 'pattern': '0.00'}})
+          style_table(analysis_ws, 'AC', frozen_cols=2, widths={'A': 200, 'B': 260, 'I': 190, 'J': 190, 'M': 190, 'Y': 220})
+          reset_conditional_formats(analysis_ws, [
+              rate_gradient([col_range(analysis_ws, 'T')], 0.7, 0.82, 0.92),        # Delivery Rate
+              rate_gradient([col_range(analysis_ws, 'U')], 0.15, 0.35, 0.6),        # Read Rate
+              text_rule([col_range(analysis_ws, 'Y')], 'NOT_BLANK', [], background=rgb(0.99, 0.91, 0.89), color=rgb(0.65, 0.15, 0.1)),
+              text_rule([col_range(analysis_ws, 'X')], 'TEXT_EQ', ['Yes'], color=rgb(0.1, 0.45, 0.25), bold=True),
+              text_rule([col_range(analysis_ws, 'W')], 'TEXT_EQ', ['Still collecting'], color=rgb(0.7, 0.45, 0.0)),
+              text_rule([col_range(analysis_ws, 'W')], 'TEXT_EQ', ['Time unavailable'], color=rgb(0.65, 0.15, 0.1)),
+          ])
 
           # Keep one webinar dashboard, reusing the former schedule tab if present.
           schedule_ws = sheets_by_title.get('Broadcast Schedule')
@@ -1567,33 +2029,48 @@ jobs:
           ensure_rows(webinar_ws, max(100, len(webinar_rows)))
           webinar_ws.clear()
           update_values(webinar_ws, 'A1', webinar_rows)
-          spreadsheet.batch_update({'requests': [{'setDataValidation': {'range': {'sheetId': webinar_ws.id}, 'rule': None}}]})
-          webinar_ws.freeze(rows=1)
-          webinar_ws.format(f'A1:J{len(webinar_rows)}', {
+          format_requests.append({'setDataValidation': {'range': {'sheetId': webinar_ws.id}, 'rule': None}})
+          freeze(webinar_ws)
+          fmt(webinar_ws, f'A1:J{len(webinar_rows)}', {
               'backgroundColor': {'red': 1, 'green': 1, 'blue': 1},
               'textFormat': {'foregroundColor': {'red': 0.12, 'green': 0.16, 'blue': 0.2}, 'fontSize': 10},
           })
-          webinar_ws.format('A1', {'textFormat': {'bold': True, 'fontSize': 18}})
+          fmt(webinar_ws, 'A1', {'textFormat': {'bold': True, 'fontSize': 18}})
           for header_row in (4, 17, message_heading + 1, top_heading + 1):
-              webinar_ws.format(f'A{header_row}:J{header_row}', {
+              fmt(webinar_ws, f'A{header_row}:J{header_row}', {
                   'backgroundColor': {'red': 0.12, 'green': 0.3, 'blue': 0.27},
                   'textFormat': {'bold': True, 'foregroundColor': {'red': 1, 'green': 1, 'blue': 1}},
                   'wrapStrategy': 'WRAP',
               })
 
-          webinar_ws.format('B11:B12', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
-          webinar_ws.format('B10', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
-          webinar_ws.format('B13', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
+          fmt(webinar_ws, 'B11:B12', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+          fmt(webinar_ws, 'B10', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
+          fmt(webinar_ws, 'B13', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
+          # Counts and rupee columns were previously left unformatted (e.g. 1336805, 17055.955).
+          fmt(webinar_ws, 'B5:B9', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+          fmt(webinar_ws, 'B14', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
           if groups:
-              webinar_ws.format(f'H18:I{17+len(groups)}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
-              for col in ('G', 'J'):
-                  webinar_ws.format(f'{col}18:{col}{17+len(groups)}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
+              fmt(webinar_ws, f'B18:F{17+len(groups)}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
           if message_groups:
               start = message_heading + 2
-              webinar_ws.format(f'F{start}:F{start+len(message_groups)-1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+              end = start + len(message_groups) - 1
+              fmt(webinar_ws, f'B{start}:E{end}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+              fmt(webinar_ws, f'G{start}:H{end}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
           if eligible:
               start = top_heading + 2
-              webinar_ws.format(f'F{start}:F{start+len(eligible)-1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+              end = start + len(eligible) - 1
+              fmt(webinar_ws, f'C{start}:E{end}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0'}})
+              fmt(webinar_ws, f'G{start}:H{end}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
+          if groups:
+              fmt(webinar_ws, f'H18:I{17+len(groups)}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+              for col in ('G', 'J'):
+                  fmt(webinar_ws, f'{col}18:{col}{17+len(groups)}', {'numberFormat': {'type': 'NUMBER', 'pattern': '#,##0.00'}})
+          if message_groups:
+              start = message_heading + 2
+              fmt(webinar_ws, f'F{start}:F{start+len(message_groups)-1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
+          if eligible:
+              start = top_heading + 2
+              fmt(webinar_ws, f'F{start}:F{start+len(eligible)-1}', {'numberFormat': {'type': 'PERCENT', 'pattern': '0.00%'}})
 
           # Replace dashboard charts, preventing duplicate charts on every run.
           chart_requests = []
@@ -1649,17 +2126,26 @@ jobs:
           if contents_ws.col_count < 8:
               contents_ws.add_cols(8 - contents_ws.col_count)
           upsert_table(contents_ws, content_headers, content_rows, 'H')
-          contents_ws.freeze(rows=1)
-          contents_ws.format(f'D2:D{len(content_rows)+1}', {'wrapStrategy': 'WRAP', 'verticalAlignment': 'TOP'})
+          freeze(contents_ws)
+          fmt(contents_ws, f'D2:D{len(content_rows)+1}', {'wrapStrategy': 'WRAP', 'verticalAlignment': 'TOP'})
+          style_table(contents_ws, 'H', frozen_cols=2)
           spreadsheet.batch_update({'requests': [
               {'updateDimensionProperties': {'range': {'sheetId': contents_ws.id, 'dimension': 'COLUMNS', 'startIndex': 3, 'endIndex': 4}, 'properties': {'pixelSize': 650}, 'fields': 'pixelSize'}},
               {'updateDimensionProperties': {'range': {'sheetId': contents_ws.id, 'dimension': 'COLUMNS', 'startIndex': 1, 'endIndex': 3}, 'properties': {'pixelSize': 260}, 'fields': 'pixelSize'}},
               {'autoResizeDimensions': {'dimensions': {'sheetId': contents_ws.id, 'dimension': 'ROWS', 'startIndex': 1, 'endIndex': len(content_rows)+1}}},
           ]})
 
+          flush_formats()  # every queued format/freeze/rule in one request
           persist_metric_cursor(next_metric_cursor)
 
           print(f'Sync complete: {new_count} new, {updated_count} updated, {len(records)} total campaigns.', flush=True)
+          write_run_summary([
+              f'- Run time: {sync_time}',
+              f'- New broadcasts: {new_count}' + (' (' + ', '.join(existing_by_id[c]["Campaign Name"] for c in sorted(new_ids)) + ')' if new_ids else ''),
+              f'- Existing broadcasts updated: {updated_count}',
+              f'- Total campaigns: {len(records)}',
+              f'- Saved metrics refreshed this run: {len(selected)}',
+          ] + backfill_lines())
           PY
 
       - name: Upload AiSensy diagnostics
