@@ -977,8 +977,22 @@ jobs:
                           bf_goto_page(list_page, cand['page_no'])
                           current = cand['page_no']
                       match = [r for r in bf_tag_rows(list_page) if r['name'] == cand['name'] and r['created'] == cand['created']]
+                      # New broadcasts sent during the run push older rows onto later pages.
+                      shifted = 0
+                      while len(match) != 1 and shifted < 4:
+                          pager_now, rows_now = bf_state(list_page)
+                          moved = bf_advance(list_page, pager_now, rows_now)
+                          if moved is None:
+                              break
+                          shifted += 1
+                          match = [r for r in moved[1] if r['name'] == cand['name'] and r['created'] == cand['created']]
                       if len(match) != 1:
                           raise RuntimeError('row not found uniquely on its list page')
+                      if shifted:
+                          cand['page_no'] += shifted
+                          for later in pending:
+                              if later is not cand and later['page_no'] >= cand['page_no'] - shifted:
+                                  later['page_no'] += shifted
                       row = list_page.locator(f'[data-bf-row="{match[0]["idx"]}"]')
                       current = None  # clicking leaves the list
                       bf_safe_click(row.get_by_text(cand['name'], exact=True).first, timeout=15000)
