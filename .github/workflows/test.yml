@@ -606,13 +606,13 @@ jobs:
               if locator.count() == 1:
                   if not locator.is_enabled():
                       return False
-                  locator.click(timeout=5000)
+                  bf_safe_click(locator)
                   page.wait_for_timeout(1000)
                   return True
               # AiSensy's footer also renders an icon-only next-page button.
               icon_button = page.locator('button').filter(has=page.locator('svg[data-testid="KeyboardArrowRightIcon"], svg[data-testid="ChevronRightIcon"]'))
               if icon_button.count() == 1 and icon_button.is_enabled():
-                  icon_button.click(timeout=5000)
+                  bf_safe_click(icon_button)
                   page.wait_for_timeout(1000)
                   return True
               return False
@@ -873,14 +873,28 @@ jobs:
                   page.wait_for_timeout(600)
               raise RuntimeError('Campaign list did not settle on a new page.')
 
+          def bf_next_page(page):
+              # AiSensy's grid overlay intercepts pointer events on the pager, so
+              # fall back to a direct element click (same as the History backfill).
+              locator = page.get_by_role('button', name=re.compile(r'^(?:go to |navigate to )?next(?: page)?$', re.I))
+              if locator.count() == 1:
+                  if not locator.is_enabled():
+                      return False
+                  bf_safe_click(locator)
+                  return True
+              icon_button = page.locator('button').filter(has=page.locator('svg[data-testid="KeyboardArrowRightIcon"], svg[data-testid="ChevronRightIcon"]'))
+              if icon_button.count() == 1 and icon_button.is_enabled():
+                  bf_safe_click(icon_button)
+                  return True
+              return False
+
           def bf_advance(page, pager, rows):
-              if not next_campaign_page(page):
+              if not bf_next_page(page):
                   return None
               return bf_settle(page, prev=(pager, bf_signature(rows)))
 
           def bf_goto_page(page, page_no):
               wait_for_list(page)
-              bf_maximise_rows_per_page(page)
               pager, rows = bf_settle(page)
               for _ in range(page_no):
                   result = bf_advance(page, pager, rows)
@@ -905,7 +919,6 @@ jobs:
 
               # 1) Scan the list newest -> oldest until every row is older than the window.
               wait_for_list(list_page)
-              bf_maximise_rows_per_page(list_page)
               pager, rows = bf_settle(list_page)
               candidates, in_window_total, page_no = [], 0, 0
               while True:
